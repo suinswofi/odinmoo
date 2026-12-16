@@ -219,10 +219,11 @@ save_database_bytes :: proc(db: ^Database) -> []byte {
 		}
 	}
 
-	// Task queue trailer: this port's forked-task records are read-only snapshots from
-	// load time (Phase 6's scheduler creates its own live tasks independently, not backed
-	// by these records) -- re-emit what was loaded, matching the original's own behavior
-	// of writing back whatever's currently queued.
+	// Task queue trailer: the server's checkpoint path swaps a live snapshot of the
+	// scheduler's queued forks into db.forked_tasks around this call, so here we write
+	// whatever is in the database's trailer (the live queue for a server checkpoint, or the
+	// loaded records for a plain dbfile round-trip). Suspended tasks cannot be snapshotted
+	// from native thread stacks, so suspended_task_count stays at its loaded value (zero).
 	write_string(&w, "0 clocks")
 	fmt.sbprintfln(&w.b, "%d queued tasks", len(db.forked_tasks))
 	for ft in db.forked_tasks {

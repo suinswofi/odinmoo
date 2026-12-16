@@ -210,6 +210,11 @@ on_forced_line :: proc(conn: ^Connection, line: string, at_front: bool) {
 @(private = "file")
 deliver :: proc(conn: ^Connection, line: string, at_front: bool, from_other_thread: bool) {
 	sync.mutex_lock(&conn.io_lock)
+	if conn.stopping {
+		sync.mutex_unlock(&conn.io_lock)
+		delete(line)
+		return
+	}
 	for conn.reader_task_id != 0 {
 		tid := conn.reader_task_id
 		conn.reader_task_id = 0
@@ -318,13 +323,18 @@ dispatch_now :: proc(conn: ^Connection, line: string) {
 }
 
 // spawn_drain starts a thread to dispatch whatever is queued, if one isn't already working.
-// Registering with conn.drains is what lets connection teardown wait for it rather than
-// pulling `conn` out from under it (see connection_handler's defer); `drain_running` keeps a
-// burst of force_input() calls from spawning a thread per line, since one drain loop already
-// picks up everything queued.
+// Each worker takes a connection reference and registers with Server.drains_done, so
+// connection_teardown can close the network side without waiting for a command parked in
+// suspend(), while server_stop still waits for every drain before tearing down the World.
+// `drain_running` keeps a burst of force_input() calls from spawning a thread per line, since
+// one drain loop already picks up everything queued.
 @(private = "file")
 spawn_drain :: proc(conn: ^Connection) {
 	sync.mutex_lock(&conn.io_lock)
+	if conn.stopping {
+		sync.mutex_unlock(&conn.io_lock)
+		return
+	}
 	already := conn.drain_running
 	if !already {
 		conn.drain_running = true
@@ -333,27 +343,40 @@ spawn_drain :: proc(conn: ^Connection) {
 	if already {
 		return
 	}
-	sync.wait_group_add(&conn.drains, 1)
+	s := conn.server
+	sync.wait_group_add(&s.drains_done, 1)
+	connection_ref(conn)
 	if !tasks.spawn_worker(conn, drain_thread_proc) {
 		// No drain worker means the queued lines just sit there until the next line arrives
-		// and tries again -- degraded, but survivable. Leaving the counter raised is not:
-		// connection teardown waits on conn.drains before it frees anything.
+		// and tries again -- degraded, but survivable. Leaving the counters raised is not:
+		// server_stop waits on drains_done, and the connection needs its reference back.
 		sync.mutex_lock(&conn.io_lock)
 		conn.drain_running = false
 		sync.mutex_unlock(&conn.io_lock)
-		sync.wait_group_done(&conn.drains)
+		connection_release(conn)
+		sync.wait_group_done(&s.drains_done)
 	}
 }
 
 @(private = "file")
 drain_thread_proc :: proc(data: rawptr) {
 	conn := (^Connection)(data)
-	defer sync.wait_group_done(&conn.drains)
+	s := conn.server
+	// Register in LIFO order: temp scratch first, then the connection reference, and only
+	// then announce to server_stop that this worker is done. That way server_stop cannot
+	// free the World (or let the test allocator go away) while either is still live.
+	defer sync.wait_group_done(&s.drains_done)
+	defer connection_release(conn)
 	// Per-thread scratch arena, only ever reclaimed explicitly -- see the reset in
 	// connection.odin's read loop for the full reasoning.
 	defer free_all(context.temp_allocator)
 	for {
 		sync.mutex_lock(&conn.io_lock)
+		if conn.stopping {
+			conn.drain_running = false
+			sync.mutex_unlock(&conn.io_lock)
+			return
+		}
 		if queue.len(conn.oob_lines) > 0 {
 			oob := queue.pop_front(&conn.oob_lines)
 			conn.oob_bytes -= len(oob)

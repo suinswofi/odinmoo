@@ -454,6 +454,25 @@ bf_renumber :: proc(w: ^Object_World, args: values.Var, ctx: ^vm.Eval_Context) -
 		w.db.objects[c].location = new_id
 	}
 
+	// Ownership references to the old number must move too (Programmer's Manual: "any
+	// verbs, properties and/or objects owned by object are also changed to be owned by the
+	// new object number"). Property values and verb code are deliberately NOT rewritten.
+	for _, other in w.db.objects {
+		if other.owner == old {
+			other.owner = new_id
+		}
+		for i in 0 ..< len(other.verbdefs) {
+			if other.verbdefs[i].owner == old {
+				other.verbdefs[i].owner = new_id
+			}
+		}
+		for i in 0 ..< len(other.propvals) {
+			if other.propvals[i].owner == old {
+				other.propvals[i].owner = new_id
+			}
+		}
+	}
+
 	return ok_result(values.obj_val(new_id))
 }
 

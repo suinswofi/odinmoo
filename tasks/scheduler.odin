@@ -53,6 +53,14 @@ Scheduler :: struct {
 	// Forks that are due to run, drained in order by fork workers (fork.odin's header).
 	// Guarded by meta_lock. `runners` counts the workers not parked in suspend()/read().
 	run_queue:     queue.Queue(rawptr),
+	// Fork jobs popped from run_queue but not yet holding big_lock (run_fork_job removes a job
+	// here as soon as it acquires big_lock, i.e. when it actually starts executing). A
+	// checkpoint can then serialize these too: while it holds big_lock they cannot have run
+	// yet, so they belong in the saved snapshot just like pending/queued ones.
+	waiting_jobs:  [dynamic]^Fork_Job,
+	// Forks that shutdown is about to discard (pending + run queue), captured by
+	// scheduler_begin_shutdown so the final checkpoint can preserve them for the next start.
+	shutdown_forks: []Saved_Fork,
 	runners:       int,
 	service_wg:    sync.Wait_Group, // the timer and every fork worker, so shutdown/destroy can wait them out
 }
@@ -123,6 +131,13 @@ scheduler_init :: proc() -> Scheduler {
 scheduler_begin_shutdown :: proc(s: ^Scheduler) {
 	sync.mutex_lock(&s.meta_lock)
 	defer sync.mutex_unlock(&s.meta_lock)
+	// Capture the delayed/queued forks that setting shutting_down is about to make the timer
+	// and workers discard, so the server's final checkpoint can save them instead of losing
+	// every pending fork on a clean shutdown. Waiting/running jobs are not captured: they
+	// run to completion before the final dump and their effects are in the database itself.
+	if len(s.shutdown_forks) == 0 {
+		s.shutdown_forks = snapshot_forks_locked(s, false)
+	}
 	s.shutting_down = true
 	for _, info in s.tasks {
 		info.killed = true
@@ -154,6 +169,11 @@ scheduler_destroy :: proc(s: ^Scheduler) {
 	sync.wait_group_wait(&s.service_wg)
 	sync.mutex_lock(&s.meta_lock)
 	delete(s.pending_forks)
+	delete(s.waiting_jobs)
+	if len(s.shutdown_forks) > 0 {
+		saved_forks_destroy(s.shutdown_forks)
+		s.shutdown_forks = nil
+	}
 	queue.destroy(&s.run_queue)
 	for _, info in s.tasks {
 		free(info)

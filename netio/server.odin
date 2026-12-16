@@ -51,6 +51,7 @@ Server :: struct {
 	running:       bool,
 	accept_done:   sync.Wait_Group, // lets server_stop know the accept loop has actually exited
 	conns_done:    sync.Wait_Group, // lets server_stop know every connection thread has actually exited
+	drains_done:   sync.Wait_Group, // ...and every drain worker (which may outlive a closing connection)
 	players_lock:  sync.Mutex, // guards `players` and `next_unconnected`, independent of the
 	// scheduler's big_lock since registration/lookup needs to work regardless of which
 	// thread happens to be executing MOO code (notify() can be called from any task) or
@@ -143,13 +144,7 @@ server_stop :: proc(s: ^Server) {
 		// disconnected on its own" case -- this is the same fix for the "we're the ones
 		// closing it" case, which that per-connection defer can't reach because the blocked
 		// thread never gets to its own defers until read() itself returns.
-		sync.mutex_lock(&conn.io_lock)
-		tid := conn.reader_task_id
-		conn.reader_task_id = 0
-		sync.mutex_unlock(&conn.io_lock)
-		if tid != 0 {
-			wake_reader_closed(s.scheduler, tid)
-		}
+		stop_connection_input(conn)
 		// shutdown(), and deliberately NOT close(): a thread blocked in recv_tcp() on this
 		// socket is not reliably woken by another thread merely close()ing the fd on Linux
 		// (the same class of accept()-vs-close() quirk noted above, for recv() instead) --
@@ -173,6 +168,10 @@ server_stop :: proc(s: ^Server) {
 	}
 	sync.mutex_unlock(&s.players_lock)
 	sync.wait_group_wait(&s.conns_done)
+	// A connection thread no longer waits for drain workers that are parked in a command
+	// (e.g. suspend()), so server_stop must wait for them itself before the caller frees the
+	// World. scheduler_begin_shutdown has already killed parked tasks by this point.
+	sync.wait_group_wait(&s.drains_done)
 
 	delete(s.players)
 	// Every worker this server started (accept loop, connection threads, their writers and
@@ -195,6 +194,7 @@ accept_loop :: proc(data: rawptr) {
 			break
 		}
 		conn := new(Connection)
+		conn.refs = 1
 		conn.socket = client
 		conn.server = s
 		conn.ansi_enabled = true

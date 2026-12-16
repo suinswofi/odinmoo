@@ -66,7 +66,9 @@ read_task_queue :: proc(r: ^Reader, version: int, db: ^Database) -> Read_Error {
 	}
 	db.suspended_task_count = nsuspended
 	if nsuspended > 0 {
-		// Needs execute.c's write_vm()/read_vm() equivalent -- Phase 3 (VM package).
+		// This port's tasks are OS threads with native call stacks, not serializable VM
+		// activation arrays, so a suspended task's full stack cannot be reconstructed. Reject
+		// rather than silently dropping the tasks; queued (not-yet-started) forks ARE restored.
 		return .Bad_Format
 	}
 	return .None

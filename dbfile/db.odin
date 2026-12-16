@@ -162,6 +162,18 @@ Verb_Cache_Entry :: struct {
 	found:   bool,
 }
 
+// forked_task_destroy releases one queued-task record's owned pieces. Exported so the server
+// can consume and free records loaded from the checkpoint trailer after scheduling them.
+forked_task_destroy :: proc(ft: ^Forked_Task_Record) {
+	delete(ft.var_names)
+	for v in ft.var_values {
+		values.free_var(v)
+	}
+	delete(ft.var_values)
+	delete(ft.program_source)
+	ft^ = {}
+}
+
 database_destroy :: proc(db: ^Database) {
 	for k in db.verb_cache {
 		delete(k)
@@ -184,13 +196,8 @@ database_destroy :: proc(db: ^Database) {
 	}
 	delete(db.objects)
 	delete(db.users)
-	for ft in db.forked_tasks {
-		delete(ft.var_names)
-		for v in ft.var_values {
-			values.free_var(v)
-		}
-		delete(ft.var_values)
-		delete(ft.program_source)
+	for i in 0 ..< len(db.forked_tasks) {
+		forked_task_destroy(&db.forked_tasks[i])
 	}
 	delete(db.forked_tasks)
 	delete(db.connections)

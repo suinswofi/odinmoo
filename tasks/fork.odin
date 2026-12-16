@@ -53,7 +53,6 @@ wire_do_fork :: proc(w: ^vm.World, s: ^Scheduler) {
 	w.fork_data = s
 }
 
-@(private = "file")
 Fork_Job :: struct {
 	s:          ^Scheduler,
 	w:          ^vm.World,
@@ -238,6 +237,7 @@ fork_worker_proc :: proc(data: rawptr) {
 			break
 		}
 		job := (^Fork_Job)(queue.pop_front(&s.run_queue))
+		append(&s.waiting_jobs, job)
 		sync.mutex_unlock(&s.meta_lock)
 		run_fork_job(job)
 		sync.mutex_lock(&s.meta_lock)
@@ -467,6 +467,18 @@ run_fork_job :: proc(job: ^Fork_Job) {
 	sync.mutex_lock(&s.big_lock)
 	defer sync.mutex_unlock(&s.big_lock)
 
+	// It is really starting now: remove it from the checkpoint-visible waiting list while
+	// big_lock is held (a checkpoint cannot snapshot it as unstarted after this point).
+	sync.mutex_lock(&s.meta_lock)
+	for i in 0 ..< len(s.waiting_jobs) {
+		if s.waiting_jobs[i] == job {
+			s.waiting_jobs[i] = s.waiting_jobs[len(s.waiting_jobs) - 1]
+			pop(&s.waiting_jobs)
+			break
+		}
+	}
+	sync.mutex_unlock(&s.meta_lock)
+
 	act := vm.Activation{
 		locals     = job.locals,
 		this       = job.this,
@@ -512,6 +524,194 @@ run_fork_job :: proc(job: ^Fork_Job) {
 		delete(r.err.msg)
 		values.free_var(r.err.value)
 	case .Normal, .Break, .Continue:
+	}
+}
+
+// Saved_Fork is the checkpoint-serializable form of a queued fork. All strings and values
+// are owned copies, independent of the live Fork_Job (which may start or be discarded as
+// soon as snapshot_forks returns). It mirrors dbfile.Forked_Task_Record without making the
+// tasks package depend on the file format.
+Saved_Fork :: struct {
+	first_lineno:   int,
+	start_time:     int,
+	task_id:        int,
+	this:           values.Objid,
+	player:         values.Objid,
+	progr:          values.Objid,
+	vloc:           values.Objid,
+	debug:          int,
+	verb:           string,
+	verbname:       string,
+	var_names:      []string,
+	var_values:     []values.Var,
+	program_source: string,
+}
+
+@(private = "file")
+saved_fork_from_job :: proc(job: ^Fork_Job, start_time: int) -> Saved_Fork {
+	names := make([]string, len(job.names.names))
+	for n, i in job.names.names {
+		names[i] = strings.clone(n)
+	}
+	vals := make([]values.Var, len(job.locals))
+	for v, i in job.locals {
+		vals[i] = values.var_ref(v)
+	}
+	return Saved_Fork{
+		first_lineno = 0,
+		start_time = start_time,
+		task_id = job.task_id,
+		this = job.this,
+		player = job.player,
+		progr = job.programmer,
+		vloc = job.verb_loc,
+		debug = job.debug ? 1 : 0,
+		verb = strings.clone(job.verb_name),
+		verbname = strings.clone(job.verb_names),
+		var_names = names,
+		var_values = vals,
+		program_source = compiler.unparse_program(job.body, &job.names, true, false),
+	}
+}
+
+// snapshot_forks_locked builds the saved copies. Caller holds meta_lock. include_waiting is
+// true for a live checkpoint (jobs waiting for big_lock have not run yet) and false for
+// shutdown, where waiting jobs will run to completion and only pending/run-queue jobs are
+// about to be discarded.
+snapshot_forks_locked :: proc(s: ^Scheduler, include_waiting: bool) -> []Saved_Fork {
+	out: [dynamic]Saved_Fork
+	now := int(time.to_unix_seconds(time.now()))
+	for pf in s.pending_forks {
+		if pf.info != nil && pf.info.killed {
+			continue
+		}
+		if job := (^Fork_Job)(pf.job); job != nil {
+			append(&out, saved_fork_from_job(job, int(time.to_unix_seconds(pf.deadline))))
+		}
+	}
+	for i in 0 ..< queue.len(s.run_queue) {
+		if job := (^Fork_Job)(queue.get(&s.run_queue, i)); job != nil {
+			append(&out, saved_fork_from_job(job, now))
+		}
+	}
+	if include_waiting {
+		for job in s.waiting_jobs {
+			if job != nil {
+				append(&out, saved_fork_from_job(job, now))
+			}
+		}
+	}
+	shrink(&out)
+	return out[:]
+}
+
+// snapshot_forks returns every queued fork that has not yet begun executing: delayed ones in
+// the timer heap, due ones still in the run queue, and ones popped by a worker that is waiting
+// for big_lock. Callers take this while holding big_lock, so a job in waiting_jobs cannot
+// have started; a job already running is no longer in waiting_jobs.
+snapshot_forks :: proc(s: ^Scheduler) -> []Saved_Fork {
+	sync.mutex_lock(&s.meta_lock)
+	defer sync.mutex_unlock(&s.meta_lock)
+	return snapshot_forks_locked(s, true)
+}
+
+// take_shutdown_forks hands the caller the pending/queued forks captured at shutdown, or nil.
+take_shutdown_forks :: proc(s: ^Scheduler) -> []Saved_Fork {
+	sync.mutex_lock(&s.meta_lock)
+	defer sync.mutex_unlock(&s.meta_lock)
+	out := s.shutdown_forks
+	s.shutdown_forks = nil
+	return out
+}
+
+saved_forks_destroy :: proc(forks: []Saved_Fork) {
+	if forks == nil {
+		return
+	}
+	for sf in forks {
+		delete(sf.verb)
+		delete(sf.verbname)
+		delete(sf.program_source)
+		for n in sf.var_names {
+			delete(n)
+		}
+		delete(sf.var_names)
+		for v in sf.var_values {
+			values.free_var(v)
+		}
+		delete(sf.var_values)
+	}
+	delete(forks)
+}
+
+// Restore_Fork is the reverse of Saved_Fork: an owned compiled body/name table/locals plus
+// activation metadata, ready to be adopted by the scheduler as a queued fork.
+Restore_Fork :: struct {
+	body:       []compiler.Stmt,
+	names:      compiler.Name_Table,
+	locals:     []values.Var,
+	delay_secs: f64,
+	this:       values.Objid,
+	player:     values.Objid,
+	caller:     values.Objid,
+	programmer: values.Objid,
+	verb_loc:   values.Objid,
+	debug:      bool,
+	task_id:    int,
+	verb_name:  string,
+	verb_names: string,
+	dobjstr:    string,
+	iobjstr:    string,
+	prepstr:    string,
+	argstr:     string,
+	dobj:       values.Objid,
+	iobj:       values.Objid,
+}
+
+// restore_fork adopts a task loaded from a checkpoint's queued-task trailer. Ownership of all
+// slices/strings in spec transfers to the scheduler (freed when the job runs or is dropped).
+restore_fork :: proc(s: ^Scheduler, w: ^vm.World, spec: Restore_Fork) {
+	task_id := spec.task_id
+	if task_id <= 0 {
+		task_id = new_task_id(s)
+	} else {
+		sync.mutex_lock(&s.meta_lock)
+		if task_id > s.next_id {
+			s.next_id = task_id
+		}
+		sync.mutex_unlock(&s.meta_lock)
+	}
+	job := new(Fork_Job)
+	job^ = Fork_Job{
+		s = s,
+		w = w,
+		body = spec.body,
+		names = spec.names,
+		locals = spec.locals,
+		delay_secs = spec.delay_secs,
+		this = spec.this,
+		player = spec.player,
+		caller = spec.caller,
+		programmer = spec.programmer,
+		verb_loc = spec.verb_loc,
+		debug = spec.debug,
+		task_id = task_id,
+		verb_name = spec.verb_name,
+		verb_names = spec.verb_names,
+		dobjstr = spec.dobjstr,
+		iobjstr = spec.iobjstr,
+		prepstr = spec.prepstr,
+		argstr = spec.argstr,
+		dobj = spec.dobj,
+		iobj = spec.iobj,
+	}
+	sync.wait_group_add(&s.active_forks, 1)
+	if spec.delay_secs > 0 {
+		schedule_fork(s, job)
+	} else {
+		sync.mutex_lock(&s.meta_lock)
+		enqueue_runnable_locked(s, job)
+		sync.mutex_unlock(&s.meta_lock)
 	}
 }
 

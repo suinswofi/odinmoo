@@ -58,7 +58,7 @@ handle_programming_line :: proc(conn: ^Connection, line: string) {
 	// Over the limit the session is ABANDONED rather than truncated: quietly installing the
 	// first 16MB of a verb body someone is still typing is the one outcome worse than making
 	// them start again.
-	if conn.program_bytes + len(line) + 1 > MAX_PROGRAM_TEXT {
+	if conn.program_bytes + len(line) + 1 > MAX_PROGRAM_TEXT || len(conn.program_lines) >= MAX_PROGRAM_LINES {
 		send_line(conn, ">> Verb text too long: .program abandoned, nothing installed <<")
 		program_session_reset(conn)
 		return
@@ -70,6 +70,12 @@ handle_programming_line :: proc(conn: ^Connection, line: string) {
 // MAX_PROGRAM_TEXT caps the source a single `.program` session may accumulate -- see
 // handle_programming_line.
 MAX_PROGRAM_TEXT :: values.MAX_STR_LEN
+
+// MAX_PROGRAM_LINES is the other half of that bound: blank lines cost only one byte each, so
+// a byte-only cap still lets a client make `program_lines` hold millions of separate string
+// headers (256MB+ at the byte cap). One million lines is also the largest code list
+// set_verb_code() can receive from MOO.
+MAX_PROGRAM_LINES :: values.MAX_LIST_LEN
 
 // program_session_reset ends a `.program` session and releases its buffer, leaving the
 // connection in ordinary command mode. Shared by the over-limit abandon above and by

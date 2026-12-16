@@ -253,11 +253,24 @@ eval_args_as_list :: proc(ctx: ^Eval_Context, args: []compiler.Arg) -> Expr_Resu
 				fail(&acc)
 				return raise_or_value(ctx, .E_TYPE)
 			}
+			// Check BEFORE appending: a list literal may splice the same near-max list
+			// repeatedly, and appending first only to reject the finished 100M-entry array
+			// is a server-killing OOM while big_lock is held.
+			if values.list_len(item_r.value) > values.MAX_LIST_LEN - len(acc) {
+				values.free_var(item_r.value)
+				fail(&acc)
+				return raise_or_value(ctx, .E_QUOTA)
+			}
 			for elem in item_r.value.data.list.items {
 				append(&acc, values.var_ref(elem))
 			}
 			values.free_var(item_r.value)
 		} else {
+			if len(acc) >= values.MAX_LIST_LEN {
+				values.free_var(item_r.value)
+				fail(&acc)
+				return raise_or_value(ctx, .E_QUOTA)
+			}
 			append(&acc, item_r.value) // ownership transfers into the list
 		}
 	}

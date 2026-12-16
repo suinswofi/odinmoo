@@ -83,8 +83,15 @@ Connection :: struct {
 	oob_lines:      queue.Queue(string), // out-of-band lines awaiting #0:do_out_of_band_command
 	oob_bytes:      int, // total length of oob_lines, for its MAX_QUEUED_INPUT bound
 	last_activity:  time.Time, // when the last line arrived (idle_seconds, connect_timeout)
-	drains:         sync.Wait_Group, // outstanding drain threads (input_queue.odin's spawn_drain)
+	stopping:       bool, // set by connection_teardown; no further queued lines may be dispatched
 	drain_running:  bool, // guards against spawning a second drain thread while one is working
+
+	// refs counts live users of this Connection: the connection thread itself plus each
+	// active drain worker. A connection is unregistered and its socket closed by
+	// connection_teardown, but a command task may still be parked (e.g. in suspend()) and
+	// therefore still hold this struct. The last reference does the final frees; atomic
+	// because drain workers release it from their own threads.
+	refs: int,
 
 	// `.program` intrinsic editor state (see program_editor.odin). Only ever touched while
 	// dispatching this connection's lines -- which happens on at most one drain worker at a
@@ -218,12 +225,25 @@ output_writer_proc :: proc(data: rawptr) {
 		sync.mutex_unlock(&conn.out_lock)
 
 		if len(local) > 0 {
-			_, serr := net.send_tcp(conn.socket, local[:])
+			// net.send_tcp is one send(2) call and may write only a prefix of the buffer
+			// (a full socket buffer or a slow/stalled client is enough). Dropping the
+			// remainder silently truncates the client's output, so keep sending until the
+			// whole batch is out or the socket fails.
+			sent := 0
+			send_failed := false
+			for sent < len(local) {
+				n, serr := net.send_tcp(conn.socket, local[sent:])
+				if serr != nil || n <= 0 {
+					send_failed = true
+					break
+				}
+				sent += n
+			}
 			clear(&local)
 			sync.mutex_lock(&conn.out_lock)
 			conn.out_in_flight = 0
 			sync.mutex_unlock(&conn.out_lock)
-			if serr != nil {
+			if send_failed {
 				// Socket dead (or shutdown() from teardown unblocked us). Stop accepting
 				// output and exit; the recv loop notices the death independently.
 				sync.mutex_lock(&conn.out_lock)
@@ -294,31 +314,61 @@ connection_handler :: proc(data: rawptr) {
 //  1. unregister_conn: after this, no other thread can obtain this ^Connection (every route
 //     goes through Server.players under players_lock -- see login.odin's lifetime note), and
 //     no new drain worker can be spawned, since every spawn_drain caller is map-gated too.
-//     It has to come FIRST: it used to run near the end, which left a window where notify(),
-//     force_input() or set_connection_option() could still find the connection in the map
-//     while its option map and input queue had already been freed.
-//  2. Wait for in-flight drain workers, which hold this same `conn` and are dispatching
-//     queued input on it. Step 1 guarantees this set can no longer grow, so the wait
-//     terminates. (Waiting on a wait group that a concurrent spawn could still add to is
-//     itself a race, which the old order had.)
-//  3. Free the per-connection state nothing can reach any more.
-//  4. Drain and stop the writer thread, THEN close the socket. Draining after step 2 rather
-//     than before it is what lets a last line produced by a drain worker actually reach the
-//     client.
-//  5. Signal conns_done, and only then free the Connection. conns_done is what server_stop
-//     waits on before deleting the players map and letting its caller free the World, so
-//     nothing may touch conn.server after it is signalled.
+//  2. stop_connection_input: mark the connection stopping and wake a task parked in read()
+//     with E_INVARG. Without this, a client disconnecting while a command waits for input
+//     leaves that drain parked forever.
+//  3. Notify the database and close the network side (flush/stop writer, close socket).
+//  4. Signal conns_done and drop the connection thread's own reference. Any still-running
+//     drain worker holds another reference; the last release frees the queues/options/
+//     program state, and server_stop waits Server.drains_done before returning so it can
+//     safely free the World.
+// connection_ref/connection_release manage the connection's lifetime. The connection thread
+// owns one reference; each drain worker takes another so a command parked in suspend()/read()
+// can keep using conn (and its mutexes/queues) after the network side has been torn down.
+connection_ref :: proc(conn: ^Connection) {
+	sync.atomic_add(&conn.refs, 1)
+}
+
+connection_release :: proc(conn: ^Connection) {
+	if sync.atomic_sub(&conn.refs, 1) > 1 {
+		return
+	}
+	// The connection is no longer reachable through Server.players (unregister_conn ran in
+	// connection_teardown), and no drain worker remains, so these buffers can finally be freed.
+	connection_io_destroy(conn)
+	program_state_destroy(conn)
+	delete(conn.name)
+	free(conn)
+}
+
+// stop_connection_input closes the input side for dispatch and wakes a task parked in read()
+// on this connection with E_INVARG. It deliberately does not free the queues/options: a drain
+// worker may still be unwinding out of a command that was using them. connection_release does
+// the frees once the last drain worker is gone.
+stop_connection_input :: proc(conn: ^Connection) {
+	sync.mutex_lock(&conn.io_lock)
+	conn.stopping = true
+	tid := conn.reader_task_id
+	conn.reader_task_id = 0
+	sync.mutex_unlock(&conn.io_lock)
+	if tid != 0 {
+		wake_reader_closed(conn.server.scheduler, tid)
+	}
+}
+
 @(private = "file")
 connection_teardown :: proc(conn: ^Connection) {
 	s := conn.server
 
 	reason, player := unregister_conn(s, conn)
-	sync.wait_group_wait(&conn.drains)
+	// Wake any task parked in read() on this connection BEFORE we stop waiting for drains.
+	// Otherwise a client that disconnects while a command is reading input leaves that
+	// command parked forever, and connection_teardown waits on it forever (and no
+	// user_client_disconnected notification is ever delivered).
+	stop_connection_input(conn)
 	// Tell the database, now that nothing can reach this connection any more -- so, as with the
 	// original's disconnect_me, nothing the notifier says is sent to it.
 	notify_disconnect(s, reason, player)
-	connection_io_destroy(conn)
-	program_state_destroy(conn)
 
 	// Give the writer a bounded chance to flush whatever is still buffered (a boot_msg
 	// ***", a last :tell from a disconnect verb) before the socket goes away. The timeout is
@@ -331,16 +381,23 @@ connection_teardown :: proc(conn: ^Connection) {
 	sync.cond_signal(&conn.out_cond)
 	sync.mutex_unlock(&conn.out_lock)
 	sync.wait_group_wait(&conn.out_done)
+	// enqueue_output now returns immediately under out_lock (out_closing is set), so it is
+	// safe to release the buffer even if a parked drain later resumes and tries to send.
+	sync.mutex_lock(&conn.out_lock)
 	delete(conn.out_buf)
+	conn.out_buf = nil
+	sync.mutex_unlock(&conn.out_lock)
 
 	net.shutdown(conn.socket, .Both)
 	net.close(conn.socket) // the one and only close of this descriptor -- see server_stop
 
-	// free first, THEN announce. conns_done is what server_stop waits on before letting its
-	// caller tear down the World -- and, under the test runner, the allocator this thread has
-	// been using. Nothing this thread allocated may still be outstanding once it is signalled.
-	delete(conn.name)
-	free(conn)
+	// Drop our own reference BEFORE announcing conns_done. With no drain worker left this
+	// frees the Connection (and its input/program state) right here; if a drain is still
+	// alive (e.g. a command suspended in suspend()) it keeps the Connection alive until it
+	// exits, and server_stop waits Server.drains_done for that before freeing the World.
+	// Either way, nothing this thread allocated is still outstanding once conns_done is
+	// signalled (the allocator this thread has been using may go away).
+	connection_release(conn)
 	sync.wait_group_done(&s.conns_done)
 }
 

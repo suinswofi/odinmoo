@@ -222,6 +222,10 @@ main :: proc() {
 		})
 		values.free_var(v)
 	}
+	// Adopt the queued forked tasks recorded in the checkpoint trailer. They are scheduled
+	// while big_lock is held, so none can start executing until all of them have been
+	// restored and the startup notifications above have completed.
+	restore_loaded_forks(&db, &world, &sched)
 	sync.mutex_unlock(&sched.big_lock)
 
 	next_checkpoint := time.time_add(time.now(), dump_interval(&ow, &sched))
@@ -231,14 +235,8 @@ main :: proc() {
 			fmt.println("CHECKPOINTING on schedule ($dump_interval)")
 			sync.atomic_store(&g_checkpoint_requested, true)
 		}
-		if sync.atomic_exchange(&g_checkpoint_requested, false) {
-			run_checkpoint(&db, &ow, &world, &sched, &s, checkpoint_db_path)
-			next_checkpoint = time.time_add(time.now(), dump_interval(&ow, &sched))
-			// Scratch memory used while writing a checkpoint isn't needed afterwards, and
-			// context.temp_allocator is a growing arena that's only ever reclaimed explicitly
-			// (see netio/connection.odin's per-line reset for the same reasoning).
-			free_all(context.temp_allocator)
-		}
+		// Report a completed write BEFORE starting another one, so each completion is
+		// delivered before a new checkpoint begins.
 		if result, finished := checkpoint_take_result(); finished {
 			// call_checkpoint_notifier: #0:checkpoint_finished(success) once the write is done.
 			args := make([]values.Var, 1)
@@ -249,6 +247,20 @@ main :: proc() {
 			})
 			sync.mutex_unlock(&sched.big_lock)
 			values.free_var(v)
+		}
+		if sync.atomic_exchange(&g_checkpoint_requested, false) {
+			if !run_checkpoint(&db, &ow, &world, &sched, &s, checkpoint_db_path) {
+				// A background write is still finishing; coalesce this request and try again
+				// on the next loop tick. This guarantees a newer snapshot is eventually taken
+				// instead of overlapping writers racing to rename over each other.
+				sync.atomic_store(&g_checkpoint_requested, true)
+			} else {
+				next_checkpoint = time.time_add(time.now(), dump_interval(&ow, &sched))
+				// Scratch memory used while writing a checkpoint isn't needed afterwards, and
+				// context.temp_allocator is a growing arena that's only ever reclaimed explicitly
+				// (see netio/connection.odin's per-line reset for the same reasoning).
+				free_all(context.temp_allocator)
+			}
 		}
 		if time.diff(last_sweep, time.now()) >= time.Second {
 			netio.sweep_connections(&s)
@@ -278,10 +290,14 @@ main :: proc() {
 	tasks.scheduler_shutdown(&sched)
 	fmt.println("DUMPING: final checkpoint before exit")
 	checkpoint_wait() // let any in-flight background checkpoint write finish first
+	// scheduler_begin_shutdown captured the pending/queued forks that shutdown discards;
+	// include them in the final dump so they survive a clean restart.
+	shutdown_forks := tasks.take_shutdown_forks(&sched)
+	defer tasks.saved_forks_destroy(shutdown_forks)
 	sync.mutex_lock(&sched.big_lock)
 	clear(&db.connections)
 	append(&db.connections, ..final_connections)
-	final_data := dbfile.save_database_bytes(&db)
+	final_data := serialize_with_forks(&db, shutdown_forks)
 	sync.mutex_unlock(&sched.big_lock)
 	ok := write_db_file(checkpoint_db_path, final_data) == nil
 	delete(final_data)
@@ -310,7 +326,10 @@ dump_interval :: proc(ow: ^objdb.Object_World, sched: ^tasks.Scheduler) -> time.
 // live connections recorded in it), whose completion is reported to #0:checkpoint_finished by
 // the main loop once the background write is done.
 @(private = "file")
-run_checkpoint :: proc(db: ^dbfile.Database, ow: ^objdb.Object_World, world: ^vm.World, sched: ^tasks.Scheduler, s: ^netio.Server, path: string) {
+run_checkpoint :: proc(db: ^dbfile.Database, ow: ^objdb.Object_World, world: ^vm.World, sched: ^tasks.Scheduler, s: ^netio.Server, path: string) -> bool {
+	if checkpoint_is_busy() {
+		return false
+	}
 	sync.mutex_lock(&sched.big_lock)
 	v, _ := objdb.run_root_verb(ow, world, objdb.Root_Call{
 		player = values.NOTHING, this = values.SYSTEM_OBJECT, verb = "checkpoint_started", args = values.empty_list(),
@@ -320,7 +339,78 @@ run_checkpoint :: proc(db: ^dbfile.Database, ow: ^objdb.Object_World, world: ^vm
 
 	conns := netio.live_connections(s)
 	defer delete(conns)
-	checkpoint(db, sched, path, conns)
+	return checkpoint(db, sched, path, conns)
+}
+
+// restore_loaded_forks consumes db.forked_tasks (the queued-task trailer loaded from the
+// checkpoint) and hands each record to the scheduler as a real forked task. The DB format
+// stores the verb source and the activation's variable bindings rather than a compiled AST,
+// so compile the source here and map the saved variable names onto the new Name_Table slots.
+@(private = "file")
+restore_loaded_forks :: proc(db: ^dbfile.Database, world: ^vm.World, sched: ^tasks.Scheduler) {
+	now_secs := int(time.to_unix_seconds(time.now()))
+	for i in 0 ..< len(db.forked_tasks) {
+		ft := &db.forked_tasks[i]
+		r := compiler.parse_program(ft.program_source, db.version, unknown_builtin_is_error = false)
+		if len(r.errors) > 0 {
+			fmt.eprintfln("RESTORE: skipping queued task #%d: %d parse error(s)", ft.task_id, len(r.errors))
+			compiler.free_stmts(r.body)
+			compiler.name_table_destroy(&r.names)
+			for e in r.errors {
+				delete(e)
+			}
+			delete(r.errors)
+			dbfile.forked_task_destroy(ft)
+			continue
+		}
+		delete(r.errors)
+
+		// Start from the normal builtin-slot bindings, then overlay the saved environment.
+		act := vm.activation_make(len(r.names.names), &r.names)
+		locals := act.locals
+		for name, i in ft.var_names {
+			if i >= len(ft.var_values) {
+				break
+			}
+			if slot := compiler.find(&r.names, name); slot >= 0 && slot < len(locals) {
+				values.free_var(locals[slot])
+				locals[slot] = values.var_ref(ft.var_values[i])
+			}
+		}
+
+		delay_secs := 0.0
+		if ft.start_time > now_secs {
+			delay_secs = f64(ft.start_time - now_secs)
+		}
+		verb_names := strings.clone(ft.verbname)
+		if len(verb_names) == 0 {
+			delete(verb_names)
+			verb_names = strings.clone(ft.verb)
+		}
+		tasks.restore_fork(sched, world, tasks.Restore_Fork{
+			body = r.body,
+			names = r.names,
+			locals = locals,
+			delay_secs = delay_secs,
+			this = ft.this,
+			player = ft.player,
+			caller = values.NOTHING,
+			programmer = ft.progr,
+			verb_loc = ft.vloc,
+			debug = ft.debug != 0,
+			task_id = ft.task_id,
+			verb_name = strings.clone(ft.verb),
+			verb_names = verb_names,
+			dobjstr = strings.clone(""),
+			iobjstr = strings.clone(""),
+			prepstr = strings.clone(""),
+			argstr = strings.clone(""),
+			dobj = values.NOTHING,
+			iobj = values.NOTHING,
+		})
+		dbfile.forked_task_destroy(ft)
+	}
+	clear(&db.forked_tasks)
 }
 
 // run_emergency_mode ports server.c's emergency_mode(): a stdin/stdout console, before the

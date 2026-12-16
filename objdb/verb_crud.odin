@@ -409,6 +409,20 @@ bf_set_verb_code :: proc(w: ^Object_World, args: values.Var, ctx: ^vm.Eval_Conte
 		return err_result_local(.E_PERM, "Permission denied")
 	}
 
+	// Bound the joined source BEFORE allocating it. Each line is itself capped at
+	// MAX_STR_LEN, but a list can hold many references to the same huge string, so a tiny
+	// source can otherwise multiply into gigabytes of builder text while holding big_lock.
+	total := i64(0)
+	for i in 1 ..= n {
+		total += i64(len(values.list_get(code_v, i).data.str.s))
+		if i > 1 {
+			total += 1
+		}
+		if total > i64(values.MAX_STR_LEN) {
+			return err_result_local(.E_QUOTA, "Value too large")
+		}
+	}
+
 	b := strings.builder_make()
 	defer strings.builder_destroy(&b)
 	for i in 1 ..= n {
@@ -427,8 +441,14 @@ bf_set_verb_code :: proc(w: ^Object_World, args: values.Var, ctx: ^vm.Eval_Conte
 	if len(r.errors) == 0 {
 		// Stored the way the original's database writer records a program
 		// (dbio_write_program: fully parenthesized, not indented), not as typed.
+		new_source := compiler.unparse_program(r.body, &r.names, true, false)
+		if len(new_source) > values.MAX_STR_LEN {
+			delete(new_source)
+			delete(r.errors)
+			return err_result_local(.E_QUOTA, "Value too large")
+		}
 		delete(vd.program_source)
-		vd.program_source = compiler.unparse_program(r.body, &r.names, true, false)
+		vd.program_source = new_source
 		vd.has_program = true
 		compile_cache_invalidate(&w.cache, h.definer, h.index)
 	}

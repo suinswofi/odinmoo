@@ -34,17 +34,39 @@ Checkpoint_Job :: struct {
 // the server right after SIGUSR2" can't lose the checkpoint that was still being written.
 checkpoint_pending: sync.Wait_Group
 
+// Only one checkpoint write may be in flight at a time. Two overlapping writers each rename
+// their own temp file over the same destination with no ordering between them, so an older
+// snapshot finishing second could overwrite a newer one. A request arriving while a write is
+// still running is coalesced (the main loop retries it), and completed outcomes are queued
+// as counters so no completion notification is lost.
+@(private = "file")
+checkpoint_in_flight: bool
+
+checkpoint_is_busy :: proc() -> bool {
+	return sync.atomic_load(&checkpoint_in_flight)
+}
+
 // checkpoint serializes db (under the scheduler's big lock) and writes it to path on a
-// background thread. Returns true if the snapshot was taken; the write itself is
-// asynchronous, matching the original's fire-and-forget dump_database() -- write failures
-// are logged by the writer thread, not reported back.
+// background thread. Returns false if another checkpoint write is still in flight; the caller
+// should retry later. The write itself is asynchronous, matching the original's
+// fire-and-forget dump_database() -- write failures are logged by the writer thread, not
+// reported back.
 checkpoint :: proc(db: ^dbfile.Database, scheduler: ^tasks.Scheduler, path: string, connections: []dbfile.Connection_Record) -> bool {
+	if sync.atomic_exchange(&checkpoint_in_flight, true) {
+		return false
+	}
+
 	sync.mutex_lock(&scheduler.big_lock)
 	// write_active_connections records the connections open NOW, not the ones the database
 	// was loaded with.
 	clear(&db.connections)
 	append(&db.connections, ..connections)
-	data := dbfile.save_database_bytes(db)
+
+	// Replace the loaded/empty forked-task trailer with a snapshot of the scheduler's
+	// currently-queued forks.
+	saved_forks := tasks.snapshot_forks(scheduler)
+	defer tasks.saved_forks_destroy(saved_forks)
+	data := serialize_with_forks(db, saved_forks)
 	clear(&db.connections)
 	sync.mutex_unlock(&scheduler.big_lock)
 
@@ -62,6 +84,38 @@ checkpoint :: proc(db: ^dbfile.Database, scheduler: ^tasks.Scheduler, path: stri
 		checkpoint_writer_proc(job)
 	}
 	return true
+}
+
+// serialize_with_forks serializes db with `saved_forks` temporarily installed as its
+// queued-task trailer. The saved copies own their strings/values; the temporary dbfile
+// records merely borrow them for save_database_bytes. Caller holds big_lock.
+serialize_with_forks :: proc(db: ^dbfile.Database, saved_forks: []tasks.Saved_Fork) -> []byte {
+	records := make([]dbfile.Forked_Task_Record, len(saved_forks))
+	for sf, i in saved_forks {
+		records[i] = dbfile.Forked_Task_Record{
+			first_lineno = sf.first_lineno,
+			start_time = sf.start_time,
+			task_id = sf.task_id,
+			this = sf.this,
+			player = sf.player,
+			progr = sf.progr,
+			vloc = sf.vloc,
+			debug = sf.debug,
+			verb = sf.verb,
+			verbname = sf.verbname,
+			var_names = sf.var_names,
+			var_values = sf.var_values,
+			program_source = sf.program_source,
+		}
+	}
+	old_forks := db.forked_tasks
+	db.forked_tasks = make([dynamic]dbfile.Forked_Task_Record, 0, len(records))
+	append(&db.forked_tasks, ..records)
+	delete(records)
+	data := dbfile.save_database_bytes(db)
+	delete(db.forked_tasks)
+	db.forked_tasks = old_forks
+	return data
 }
 
 @(private = "file")
@@ -85,21 +139,33 @@ write_db_file :: proc(path: string, data: []byte) -> os.Error {
 	return nil
 }
 
-// The outcome of the most recent background write, for the main loop to pass on to
-// #0:checkpoint_finished: 0 = nothing new, 1 = failed, 2 = succeeded (server.c's
-// checkpoint_finished).
+// Completed background writes waiting for the main loop to pass on to
+// #0:checkpoint_finished. Counters rather than one slot: even with single-flight snapshotting,
+// a very fast next writer can finish before the main loop consumes the previous completion,
+// and both notifications must still be delivered.
 @(private = "file")
-checkpoint_outcome: int
+checkpoint_ok_count: int
+@(private = "file")
+checkpoint_fail_count: int
 
 @(private = "file")
 checkpoint_report :: proc(ok: bool) {
-	sync.atomic_store(&checkpoint_outcome, ok ? 2 : 1)
+	if ok {
+		sync.atomic_add(&checkpoint_ok_count, 1)
+	} else {
+		sync.atomic_add(&checkpoint_fail_count, 1)
+	}
 }
 
-// checkpoint_take_result reports (and clears) a finished background write.
+// checkpoint_take_result reports (and clears) one finished background write.
 checkpoint_take_result :: proc() -> (ok: bool, finished: bool) {
-	r := sync.atomic_exchange(&checkpoint_outcome, 0)
-	return r == 2, r != 0
+	if sync.atomic_load(&checkpoint_fail_count) > 0 && sync.atomic_sub(&checkpoint_fail_count, 1) > 0 {
+		return false, true
+	}
+	if sync.atomic_load(&checkpoint_ok_count) > 0 && sync.atomic_sub(&checkpoint_ok_count, 1) > 0 {
+		return true, true
+	}
+	return false, false
 }
 
 // checkpoint_wait blocks until every background checkpoint write has finished -- called by
@@ -116,6 +182,7 @@ checkpoint_writer_proc :: proc(data: rawptr) {
 	// is finished with everything, and main() goes on to dump the database and exit; releasing
 	// it while frees are still pending means those frees race the process tearing down.
 	defer sync.wait_group_done(&checkpoint_pending)
+	defer sync.atomic_store(&checkpoint_in_flight, false)
 	defer free(job)
 	defer delete(job.data)
 	defer delete(job.path)
